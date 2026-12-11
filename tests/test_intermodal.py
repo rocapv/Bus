@@ -1,10 +1,19 @@
 """intermodal.ruta: metro + bus entre dos punts, amb una xarxa de metro de mentida
 (sense xarxa: no es demana res a MetroViu)."""
+import json
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 
 from backend import intermodal as im
+
+
+def _fitxer(text: str) -> Path:
+    f = Path(tempfile.mkdtemp()) / "dades.json"
+    f.write_text(text, encoding="utf-8")
+    return f
 
 # una línia de metro est-oest de 8,5 km al sud de València, lluny de tot
 EST_A = {"id": 901, "nombre": "Prova Oest", "lat": 39.40, "lng": -0.45, "lineas": [1]}
@@ -80,3 +89,32 @@ def test_els_nocturns_no_entren_de_dia(xarxa, monkeypatch):
     assert all(n.startswith("N") for n in r["fora_de_servei"]) and "N9" in r["fora_de_servei"]
     linies = {l["linia"] for a in r["alternatives"] for l in a["trams"] if l["tipus"] == "bus"}
     assert not any(l.startswith("N") for l in linies)
+
+
+def test_la_pertinenca_de_cada_linia_ve_de_la_seua_capa_de_parades(monkeypatch):
+    """`parades` (la capa "Paradas" d'eixa línia) manda sobre el camp `lineas` de
+    cada parada, que és més ample: amb ell la 14 agafava el ramal del Tremolar,
+    a 1-2 km del seu traçat (11/12/2026)."""
+    stops = [{"id": 1, "nom": "A", "lat": 39.40, "lng": -0.40, "lineas": ["14", "77"]},
+             {"id": 2, "nom": "B", "lat": 39.41, "lng": -0.40, "lineas": ["14", "77"]},
+             {"id": 3, "nom": "Lluny", "lat": 39.30, "lng": -0.30, "lineas": ["14", "77"]}]
+    routes = {"14": {"color": None, "paths": [[[39.40, -0.40], [39.41, -0.40]]], "parades": [1, 2]},
+              "77": {"color": None, "paths": [[[39.40, -0.40], [39.41, -0.40]]]}}
+    monkeypatch.setattr(im, "_bus_net", None)
+    monkeypatch.setattr(im, "STOPS_FILE", _fitxer(json.dumps(stops)))
+    monkeypatch.setattr(im, "ROUTES_FILE", _fitxer(json.dumps(routes)))
+    b = im._bus()
+    assert sorted(b["per_linia"]["14"]) == [0, 1]          # la de lluny, fora
+    assert sorted(b["per_linia"]["77"]) == [0, 1, 2]       # sense `parades`: el camp ample
+    im._bus_net = None
+
+
+def test_dues_parades_que_la_linia_no_uneix_no_son_un_tram(monkeypatch):
+    """Si la línia té traçat i el traçat no les uneix, no hi ha distància: abans
+    es tornava la línia recta i el planificador s'inventava el tram."""
+    monkeypatch.setattr(im, "_dist_bus", {"14": {"0,1": 1200}})
+    a, b = (39.40, -0.40), (39.41, -0.40)
+    assert im._metres_bus("14", 0, 1, a, b) == 1200
+    assert im._metres_bus("14", 0, 9, a, b) == float("inf")
+    # una línia sense traçat (nocturns) sí que va per l'aproximació recta
+    assert im._metres_bus("N9", 0, 9, a, b) == pytest.approx(im.dist_m(a, b) * im.DETOUR_BUS)

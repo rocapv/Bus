@@ -114,10 +114,25 @@ def _bus():
     if _bus_net is None:
         stops = json.loads(STOPS_FILE.read_text(encoding="utf-8"))
         routes = json.loads(ROUTES_FILE.read_text(encoding="utf-8"))
-        per_linia: dict[str, list[int]] = {}
+        # Quines parades serveix cada línia. La bona és la llista `parades` de
+        # routes.json (la capa "Paradas" d'eixa línia al geoportal); el camp
+        # `lineas` de cada parada és més ample i inclou ramals que el traçat
+        # publicat no cobrix (la 14: 78 parades contra 53, amb el Tremolar i
+        # Pinedo a 1-2 km de la seua traça). Amb el camp ample el planificador
+        # proposava tram de bus entre parades que la línia no enlaça, i el mapa
+        # el dibuixava recte (11/12/2026).
+        per_id: dict[int, int] = {}
         for i, s in enumerate(stops):
+            if s.get("id"):
+                per_id.setdefault(int(s["id"]), i)
+        per_linia: dict[str, list[int]] = {}
+        for l, r in routes.items():                   # nocturns sense traçat: fora
+            ids = r.get("parades")
+            if ids:
+                per_linia[l] = [per_id[int(x)] for x in ids if int(x) in per_id]
+        for i, s in enumerate(stops):                 # routes.json antic, sense `parades`
             for l in s.get("lineas") or []:
-                if l in routes:                       # nocturns sense traçat: fora
+                if l in routes and not (routes[l].get("parades")):
                     per_linia.setdefault(l, []).append(i)
         _bus_net = {"stops": stops, "routes": routes, "per_linia": per_linia}
     return _bus_net
@@ -195,10 +210,16 @@ def prepara():
 
 
 def _metres_bus(linea: str, i: int, j: int, a, b) -> float:
+    """Metres pel traçat entre dues parades de la línia. inf si la línia TÉ traçat
+    però eixes dues parades no hi estan unides: abans es tornava la distància en
+    línia recta i això li inventava un tram impossible al planificador, que el
+    mapa pintava recte (11/12/2026). Les línies sense traçat (nocturns) sí que
+    van per l'aproximació recta: no hi ha res millor."""
     if _dist_bus is not None:
-        d = _dist_bus.get(linea, {}).get(f"{min(i, j)},{max(i, j)}")
-        if d is not None:
-            return d
+        per_linia = _dist_bus.get(linea)
+        if per_linia is not None:
+            d = per_linia.get(f"{min(i, j)},{max(i, j)}")
+            return d if d is not None else math.inf
     return dist_m(a, b) * DETOUR_BUS
 
 
@@ -362,8 +383,11 @@ def _dijkstra(g: _Graf, orig, dest, modes: set[str], arr: dict, fora: set[str]):
                 q = g.nodes[m]
                 if mode == "bus":
                     espera, viu, cap = ESPERA_BUS, False, None
-                    viatge = _metres_bus(ln["nom"], p["i"], q["i"], (p["lat"], p["lng"]),
-                                         (q["lat"], q["lng"])) / BUS_MS
+                    metres = _metres_bus(ln["nom"], p["i"], q["i"], (p["lat"], p["lng"]),
+                                         (q["lat"], q["lng"]))
+                    if metres == math.inf:            # la línia no uneix estes dues parades
+                        continue
+                    viatge = metres / BUS_MS
                 else:
                     espera, viu, cap = _espera_metro(g, arr, ln, n, m, t)
                     viatge = abs(ln["d"][m] - ln["d"][n]) / (TRAM_MS if mode == "tram" else METRO_MS)
@@ -495,7 +519,11 @@ def _descriu(g: _Graf, trams, orig, dest, buses_vius) -> dict:
                 leg["geo"], metres = cami
                 viatge = metres / BUS_MS
             else:
+                # el geoportal no publica traçat d'algunes línies diürnes (la 15) ni
+                # de cap nocturn: recta entre parades, i es diu (`recte`) perquè el
+                # mapa no la pinte com si fora el recorregut de veritat
                 leg["geo"] = [A, B]
+                leg["recte"] = True
             leg["parada_de"], leg["parada_a"] = pa["id"], pb["id"]
             vius = [x for x in buses_vius if x.get("linea") == ln["nom"]]
             leg["busos_en_servei"] = len(vius)
